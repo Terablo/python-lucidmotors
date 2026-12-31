@@ -226,10 +226,8 @@ async def one_test(api):
 
     say("\nAfter:")
     describe(vehicle)
-    say(
     state = "open" if opening else "closed"
     say(f"RESULT  car reported the door {state}: {'YES' if moved else 'no'}")
-    )
     say(f"RESULT  request showed up in the car status: {'YES' if echoed else 'no'}")
     say("RESULT  what I saw: " + input("What did the door do? (your words): "))
 
