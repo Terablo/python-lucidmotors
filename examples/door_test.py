@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Try DoorControl on one door, while you stand next to it.
+
+Asks which door and whether to open or close it, waits long enough for you to
+walk to the car, sends the command ONCE, then watches the car's reports and
+prints every field that changed. Nothing is sent until you type OPEN or CLOSE.
+
+It refuses to send unless the car says it is in Park and the door is in the
+opposite position. Ctrl-C stops it at any point.
+
+Everything printed is also written to door-test.log. Your password, VIN and
+the car's location are never written or printed.
+"""
+
+import asyncio
+import getpass
+import sys
+from datetime import datetime, timedelta
+
+from lucidmotors import (
+    APIError,
+    DoorLocation,
+    DoorState,
+    GearPosition,
+    LockState,
+    LucidAPI,
+    PowerState,
+)
+
+DOORS = {
+    "1": (
+        "front left",
+        DoorLocation.DOOR_LOCATION_FRONT_LEFT,
+        "front_left_door",
+        "door_left_front_req",
+    ),
+    "2": (
+        "front right",
+        DoorLocation.DOOR_LOCATION_FRONT_RIGHT,
+        "front_right_door",
+        "door_right_front_req",
+    ),
+    "3": (
+        "rear left",
+        DoorLocation.DOOR_LOCATION_REAR_LEFT,
+        "rear_left_door",
+        "door_left_rear_req",
+    ),
+    "4": (
+        "rear right",
+        DoorLocation.DOOR_LOCATION_REAR_RIGHT,
+        "rear_right_door",
+        "door_right_rear_req",
+    ),
+}
+
+POLL_SECONDS = 10
+WATCH_SECONDS = 90
+
+_log = None
+
+
+def say(text=""):
+    print(text)
+    if _log is not None:
+        _log.write(f"{datetime.now():%H:%M:%S} {text}\n")
+        _log.flush()
+
+
+def flatten(message, prefix=""):
+    """Every set field of a protobuf message as {dotted.name: value}."""
+    out = {}
+    for field, value in message.ListFields():
+        name = prefix + field.name
+        if name == "gps":
+            continue
+        if field.message_type is not None and hasattr(value, "ListFields"):
+            out.update(flatten(value, name + "."))
+        elif field.enum_type is not None and isinstance(value, int):
+            known = field.enum_type.values_by_number.get(value)
+            out[name] = known.name if known else f"unnamed({value})"
+        else:
+            out[name] = str(value)
+    return out
+
+
+async def read(api):
+    """A fresh reading of the first car (fetch_vehicles caches for 15 s)."""
+    if api.session_time_remaining < timedelta(seconds=60):
+        await api.authentication_refresh()
+    api.fetch_vehicles.cache_clear()
+    return (await api.fetch_vehicles())[0]
+
+
+def describe(vehicle):
+    body = vehicle.state.body
+    say(
+        f"  gear {GearPosition.Name(vehicle.state.gear_position)}"
+        f", power {PowerState.Name(vehicle.state.power)}"
+        f", locks {LockState.Name(body.door_locks)}"
+    )
+    for label, _, field, _ in DOORS.values():
+        say(f"  {label:<12}{DoorState.Name(getattr(body, field))}")
+
+
+def refusal(vehicle, field, opening):
+    """Why the command must not be sent now, or None."""
+    if vehicle.state.gear_position != GearPosition.GEAR_PARK:
+        return "the car does not say it is in Park"
+    now = getattr(vehicle.state.body, field)
+    if opening and now != DoorState.DOOR_STATE_CLOSED:
+        return f"that door is {DoorState.Name(now)}, not closed"
+    if not opening and now not in (
+        DoorState.DOOR_STATE_OPEN,
+        DoorState.DOOR_STATE_AJAR,
+    ):
+        return f"that door is {DoorState.Name(now)}, not open"
+    return None
+
+
+async def one_test(api):
+    pick = input(
+        "\nWhich door? 1 front left, 2 front right, 3 rear left, 4 rear right: "
+    )
+    if pick.strip() not in DOORS:
+        say("Not one of the four doors. Nothing sent.")
+        return
+    label, location, field, request_field = DOORS[pick.strip()]
+    direction = input("Open or close it? [open/close]: ").strip().lower()
+    if direction not in ("open", "close"):
+        say("Not open or close. Nothing sent.")
+        return
+    opening = direction == "open"
+    wait = input("Seconds you need to get to the car [60]: ").strip() or "60"
+    if not wait.isdigit() or int(wait) > 600:
+        say("That is not a number of seconds up to 600. Nothing sent.")
+        return
+
+    print(f"\nThis will {direction} the {label.upper()} door in {wait} s.")
+    print("Be at the car before then, with people, walls and other cars clear of it.")
+    if input(f"Type {direction.upper()} to go: ").strip() != direction.upper():
+        say("Not confirmed. Nothing sent.")
+        return
+
+    for left in range(int(wait), 0, -1):
+        print(f"\r  sending in {left:>3} s  (Ctrl-C to cancel) ", end="", flush=True)
+        await asyncio.sleep(1)
+    print()
+
+    vehicle = await read(api)
+    if vehicle.state.power == PowerState.POWER_STATE_SLEEP:
+        say("The car is asleep. Waking it, then waiting 30 s.")
+        await api.wakeup_vehicle(vehicle)
+        await asyncio.sleep(30)
+        vehicle = await read(api)
+
+    say(f"\nBefore ({direction} {label}):")
+    describe(vehicle)
+    why = refusal(vehicle, field, opening)
+    if why:
+        say(f"NOT SENT: {why}.")
+        return
+
+    before = flatten(vehicle.state)
+    command = api.doors_open if opening else api.doors_close
+    say(f"\nSending: {direction} {label}")
+    try:
+        await command(vehicle, [location])
+    except APIError as exc:
+        say(f"LUCID REFUSED IT: {exc}")
+        return
+    say("Lucid accepted the command. Watch the door.")
+
+    wanted = DoorState.DOOR_STATE_OPEN if opening else DoorState.DOOR_STATE_CLOSED
+    moved = echoed = False
+    seen = dict(before)
+    for elapsed in range(POLL_SECONDS, WATCH_SECONDS + 1, POLL_SECONDS):
+        await asyncio.sleep(POLL_SECONDS)
+        try:
+            vehicle = await read(api)
+        except APIError as exc:
+            say(f"  +{elapsed:>2} s  no reading: {exc}")
+            continue
+        now = flatten(vehicle.state)
+        for name in sorted(now.keys() | seen.keys()):
+            if name != "last_updated_ms" and now.get(name) != seen.get(name):
+                say(f"  +{elapsed:>2} s  {name}: {seen.get(name)} -> {now.get(name)}")
+        seen = now
+        reading = getattr(vehicle.state.body, field)
+        moved = moved or reading == wanted
+        if opening:
+            moved = moved or reading == DoorState.DOOR_STATE_AJAR
+        echo = f"mobile_app_request.{request_field}"
+        echoed = echoed or now.get(echo) != before.get(echo)
+
+    say("\nAfter:")
+    describe(vehicle)
+    say(f"RESULT  car reported the door {direction}: {'YES' if moved else 'no'}")
+    say(f"RESULT  car echoed the request: {'YES' if echoed else 'no'}")
+    say("RESULT  what I saw: " + input("What did the door do? (your words): "))
+
+
+async def main():
+    global _log
+    username = input("Lucid account email: ")
+    password = getpass.getpass("Lucid password (not shown): ")
+    async with LucidAPI() as api:
+        await api.login(username, password)
+        vehicle = await read(api)
+        _log = open("door-test.log", "a", encoding="utf-8")
+        say(f"Car: {vehicle.config.nickname}")
+        describe(vehicle)
+        while True:
+            await one_test(api)
+            if input("\nTry another door or direction? [y/N]: ").strip().lower() != "y":
+                break
+    print("\nDone. Paste everything above, or the file door-test.log, into the thread.")
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except APIError as exc:
+        sys.exit(f"Lucid refused: {exc}")
+    except KeyboardInterrupt:
+        sys.exit("\nStopped.")
