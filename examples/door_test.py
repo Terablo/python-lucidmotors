@@ -7,10 +7,12 @@ prints every field that changed. Nothing is sent until you type OPEN or CLOSE.
 
 It refuses to send unless the car says it is in Park, the door is in the
 opposite position and, for opening, the car is unlocked. If the car is locked
-it offers to unlock it first, and asks before doing so. Ctrl-C stops it at any point.
+it offers to unlock it first, and asks before doing so. Ctrl-C stops it at any
+point.
 
 Everything printed is also written to door-test.log. Your password, VIN and
-the car's location are never written or printed.
+the car's location are left out. Fields the library has no name for are shown as
+raw numbers, since nobody knows what they hold.
 """
 
 import asyncio
@@ -18,6 +20,7 @@ import getpass
 import sys
 from datetime import datetime, timedelta
 
+from google.protobuf.unknown_fields import UnknownFieldSet
 from grpc import StatusCode
 from tenacity import RetryError
 
@@ -85,8 +88,16 @@ def say(text=""):
 
 
 def flatten(message, prefix=""):
-    """Every set field of a protobuf message as {dotted.name: value}."""
+    """Every set field of a protobuf message as {dotted.name: value}.
+
+    Fields the library has no name for are kept as "?<number>": if the car
+    reports its door handles anywhere, that is where it would be.
+    """
     out = {}
+    for extra in UnknownFieldSet(message):
+        name = f"{prefix}?{extra.field_number}"
+        value = extra.data.hex() if isinstance(extra.data, bytes) else str(extra.data)
+        out[name] = f"{out[name]},{value}" if name in out else value
     for field, value in message.ListFields():
         name = prefix + field.name
         if name == "gps":
@@ -99,6 +110,12 @@ def flatten(message, prefix=""):
         else:
             out[name] = str(value)
     return out
+
+
+def show_changes(lead, old, new):
+    for name in sorted(old.keys() | new.keys()):
+        if name != "last_updated_ms" and new.get(name) != old.get(name):
+            say(f"{lead}{name}: {old.get(name)} -> {new.get(name)}")
 
 
 async def read(api):
@@ -179,6 +196,7 @@ async def one_test(api):
         await asyncio.sleep(30)
         vehicle = await read(api)
     least = 0
+    handles_out = None
     if opening and is_locked(vehicle):
         print("\nThe car is locked. This test needs it unlocked, with the handles in.")
         print("I can unlock all doors now. The handles will pop out, and I will wait")
@@ -189,6 +207,9 @@ async def one_test(api):
         await api.doors_unlock(vehicle)
         say("Unlock sent. Keep the key by the car, or it locks itself again.")
         least = HANDLES_IN_SECONDS
+        print("Reading the car while the handles are out (25 s)...")
+        await asyncio.sleep(25)
+        handles_out = flatten((await read(api)).state)
 
     wait = input("Seconds you need to get to the car [60]: ").strip() or "60"
     if not wait.isdigit() or int(wait) > 600:
@@ -216,6 +237,11 @@ async def one_test(api):
         return
 
     before = flatten(vehicle.state)
+    if handles_out is not None:
+        say("  changed since the handles were out:")
+        show_changes("    ", handles_out, before)
+    unnamed = [name for name in before if "?" in name]
+    say(f"  fields the library has no name for: {', '.join(unnamed) or 'none'}")
     say(f"\nSending: {direction} {label}")
     try:
         await api.doors_control(vehicle, ACTIONS[direction], [location])
@@ -237,9 +263,7 @@ async def one_test(api):
             say(f"  +{elapsed:>2} s  no reading: {exc}")
             continue
         now = flatten(vehicle.state)
-        for name in sorted(now.keys() | seen.keys()):
-            if name != "last_updated_ms" and now.get(name) != seen.get(name):
-                say(f"  +{elapsed:>2} s  {name}: {seen.get(name)} -> {now.get(name)}")
+        show_changes(f"  +{elapsed:>2} s  ", seen, now)
         seen = now
         reading = getattr(vehicle.state.body, field)
         if opening:
