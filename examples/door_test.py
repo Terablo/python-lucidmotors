@@ -18,6 +18,7 @@ import sys
 from datetime import datetime, timedelta
 
 from grpc import StatusCode
+from tenacity import RetryError
 
 from lucidmotors import (
     APIError,
@@ -56,8 +57,18 @@ DOORS = {
     ),
 }
 
-POLL_SECONDS = 10
-WATCH_SECONDS = 90
+# Lucid limits reads per account and Home Assistant is reading too: every 10 s
+# ran into the limit after a minute.
+POLL_SECONDS = 20
+WATCH_SECONDS = 80
+
+# What to ask the door for. "pop" is the car's own word for a door that is
+# unlatched but not open, in case a door with no motor only answers to that.
+ACTIONS = {
+    "open": DoorState.DOOR_STATE_OPEN,
+    "close": DoorState.DOOR_STATE_CLOSED,
+    "pop": DoorState.DOOR_STATE_AJAR,
+}
 
 _log = None
 
@@ -99,6 +110,9 @@ async def read(api):
                 await api.authentication_refresh()
             api.fetch_vehicles.cache_clear()
             return (await api.fetch_vehicles())[0]
+        except RetryError as exc:
+            # The library gave up on the rate limit; hand on what Lucid said.
+            raise exc.last_attempt.exception() from None
         except APIError as exc:
             if exc.code != StatusCode.UNAVAILABLE or attempt == 4:
                 raise
@@ -140,11 +154,11 @@ async def one_test(api):
         say("Not one of the four doors. Nothing sent.")
         return
     label, location, field, request_field = DOORS[pick.strip()]
-    direction = input("Open or close it? [open/close]: ").strip().lower()
-    if direction not in ("open", "close"):
-        say("Not open or close. Nothing sent.")
+    direction = input("What should it do? [open/close/pop]: ").strip().lower()
+    if direction not in ACTIONS:
+        say("Not open, close or pop. Nothing sent.")
         return
-    opening = direction == "open"
+    opening = direction != "close"
     wait = input("Seconds you need to get to the car [60]: ").strip() or "60"
     if not wait.isdigit() or int(wait) > 600:
         say("That is not a number of seconds up to 600. Nothing sent.")
@@ -176,10 +190,9 @@ async def one_test(api):
         return
 
     before = flatten(vehicle.state)
-    command = api.doors_open if opening else api.doors_close
     say(f"\nSending: {direction} {label}")
     try:
-        await command(vehicle, [location])
+        await api.doors_control(vehicle, ACTIONS[direction], [location])
     except APIError as exc:
         if exc.code in (StatusCode.UNAVAILABLE, StatusCode.DEADLINE_EXCEEDED):
             say(f"CONNECTION LOST WHILE SENDING, the car may still act: {exc}")
@@ -188,7 +201,6 @@ async def one_test(api):
         return
     say("Lucid accepted the command. Watch the door.")
 
-    wanted = DoorState.DOOR_STATE_OPEN if opening else DoorState.DOOR_STATE_CLOSED
     moved = echoed = False
     seen = dict(before)
     for elapsed in range(POLL_SECONDS, WATCH_SECONDS + 1, POLL_SECONDS):
@@ -204,16 +216,21 @@ async def one_test(api):
                 say(f"  +{elapsed:>2} s  {name}: {seen.get(name)} -> {now.get(name)}")
         seen = now
         reading = getattr(vehicle.state.body, field)
-        moved = moved or reading == wanted
         if opening:
-            moved = moved or reading == DoorState.DOOR_STATE_AJAR
+            wanted = (DoorState.DOOR_STATE_OPEN, DoorState.DOOR_STATE_AJAR)
+        else:
+            wanted = (DoorState.DOOR_STATE_CLOSED,)
+        moved = moved or reading in wanted
         echo = f"mobile_app_request.{request_field}"
         echoed = echoed or now.get(echo) != before.get(echo)
 
     say("\nAfter:")
     describe(vehicle)
-    say(f"RESULT  car reported the door {direction}: {'YES' if moved else 'no'}")
-    say(f"RESULT  car echoed the request: {'YES' if echoed else 'no'}")
+    say(
+    state = "open" if opening else "closed"
+    say(f"RESULT  car reported the door {state}: {'YES' if moved else 'no'}")
+    )
+    say(f"RESULT  request showed up in the car status: {'YES' if echoed else 'no'}")
     say("RESULT  what I saw: " + input("What did the door do? (your words): "))
 
 
