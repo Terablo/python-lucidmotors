@@ -5,8 +5,9 @@ Asks which door and whether to open or close it, waits long enough for you to
 walk to the car, sends the command ONCE, then watches the car's reports and
 prints every field that changed. Nothing is sent until you type OPEN or CLOSE.
 
-It refuses to send unless the car says it is in Park and the door is in the
-opposite position. Ctrl-C stops it at any point.
+It refuses to send unless the car says it is in Park, the door is in the
+opposite position and, for opening, the car is unlocked. If the car is locked
+it offers to unlock it first, and asks before doing so. Ctrl-C stops it at any point.
 
 Everything printed is also written to door-test.log. Your password, VIN and
 the car's location are never written or printed.
@@ -60,7 +61,10 @@ DOORS = {
 # Lucid limits reads per account and Home Assistant is reading too: every 10 s
 # ran into the limit after a minute.
 POLL_SECONDS = 20
-WATCH_SECONDS = 80
+WATCH_SECONDS = 40
+
+# The owner's manual: handles left alone go back in after two minutes.
+HANDLES_IN_SECONDS = 150
 
 # What to ask the door for. "pop" is the car's own word for a door that is
 # unlatched but not open, in case a door with no motor only answers to that.
@@ -131,10 +135,16 @@ def describe(vehicle):
         say(f"  {label:<12}{DoorState.Name(getattr(body, field))}")
 
 
+def is_locked(vehicle):
+    return vehicle.state.body.door_locks != LockState.LOCK_STATE_UNLOCKED
+
+
 def refusal(vehicle, field, opening):
     """Why the command must not be sent now, or None."""
     if vehicle.state.gear_position != GearPosition.GEAR_PARK:
         return "the car does not say it is in Park"
+    if opening and is_locked(vehicle):
+        return "the car is locked (did it lock itself when the key left?)"
     now = getattr(vehicle.state.body, field)
     if opening and now != DoorState.DOOR_STATE_CLOSED:
         return f"that door is {DoorState.Name(now)}, not closed"
@@ -159,10 +169,32 @@ async def one_test(api):
         say("Not open, close or pop. Nothing sent.")
         return
     opening = direction != "close"
+
+    # Before anyone walks anywhere: a car that is asleep or locked would only
+    # turn the walk into a wasted try.
+    vehicle = await read(api)
+    if vehicle.state.power == PowerState.POWER_STATE_SLEEP:
+        say("The car is asleep. Waking it, then waiting 30 s.")
+        await api.wakeup_vehicle(vehicle)
+        await asyncio.sleep(30)
+        vehicle = await read(api)
+    least = 0
+    if opening and is_locked(vehicle):
+        print("\nThe car is locked. This test needs it unlocked, with the handles in.")
+        print("I can unlock all doors now. The handles will pop out, and I will wait")
+        print(f"{HANDLES_IN_SECONDS} s for them to go back in before sending.")
+        if input("Unlock the car now? [y/N]: ").strip().lower() != "y":
+            say("Left locked. Nothing sent.")
+            return
+        await api.doors_unlock(vehicle)
+        say("Unlock sent. Keep the key by the car, or it locks itself again.")
+        least = HANDLES_IN_SECONDS
+
     wait = input("Seconds you need to get to the car [60]: ").strip() or "60"
     if not wait.isdigit() or int(wait) > 600:
         say("That is not a number of seconds up to 600. Nothing sent.")
         return
+    wait = max(int(wait), least)
 
     print(f"\nThis will {direction} the {label.upper()} door in {wait} s.")
     print("Be at the car before then, with people, walls and other cars clear of it.")
@@ -170,18 +202,12 @@ async def one_test(api):
         say("Not confirmed. Nothing sent.")
         return
 
-    for left in range(int(wait), 0, -1):
+    for left in range(wait, 0, -1):
         print(f"\r  sending in {left:>3} s  (Ctrl-C to cancel) ", end="", flush=True)
         await asyncio.sleep(1)
     print()
 
     vehicle = await read(api)
-    if vehicle.state.power == PowerState.POWER_STATE_SLEEP:
-        say("The car is asleep. Waking it, then waiting 30 s.")
-        await api.wakeup_vehicle(vehicle)
-        await asyncio.sleep(30)
-        vehicle = await read(api)
-
     say(f"\nBefore ({direction} {label}):")
     describe(vehicle)
     why = refusal(vehicle, field, opening)
@@ -229,7 +255,10 @@ async def one_test(api):
     state = "open" if opening else "closed"
     say(f"RESULT  car reported the door {state}: {'YES' if moved else 'no'}")
     say(f"RESULT  request showed up in the car status: {'YES' if echoed else 'no'}")
-    say("RESULT  what I saw: " + input("What did the door do? (your words): "))
+    say(
+        "RESULT  what I saw: "
+        + input("What moved? Which handles, or the door itself (your words): ")
+    )
 
 
 async def main():
