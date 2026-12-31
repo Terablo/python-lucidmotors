@@ -17,6 +17,8 @@ import getpass
 import sys
 from datetime import datetime, timedelta
 
+from grpc import StatusCode
+
 from lucidmotors import (
     APIError,
     DoorLocation,
@@ -85,11 +87,23 @@ def flatten(message, prefix=""):
 
 
 async def read(api):
-    """A fresh reading of the first car (fetch_vehicles caches for 15 s)."""
-    if api.session_time_remaining < timedelta(seconds=60):
-        await api.authentication_refresh()
-    api.fetch_vehicles.cache_clear()
-    return (await api.fetch_vehicles())[0]
+    """A fresh reading of the first car (fetch_vehicles caches for 15 s).
+
+    Lucid drops a connection that sat idle at a prompt, and the next call is
+    what finds out, so reads try again on a new one. The door command itself
+    is never repeated: a dropped reply does not prove the car missed it.
+    """
+    for attempt in range(5):
+        try:
+            if api.session_time_remaining < timedelta(seconds=60):
+                await api.authentication_refresh()
+            api.fetch_vehicles.cache_clear()
+            return (await api.fetch_vehicles())[0]
+        except APIError as exc:
+            if exc.code != StatusCode.UNAVAILABLE or attempt == 4:
+                raise
+            print("  connection dropped, reconnecting...")
+            await asyncio.sleep(2)
 
 
 def describe(vehicle):
@@ -167,7 +181,10 @@ async def one_test(api):
     try:
         await command(vehicle, [location])
     except APIError as exc:
-        say(f"LUCID REFUSED IT: {exc}")
+        if exc.code in (StatusCode.UNAVAILABLE, StatusCode.DEADLINE_EXCEEDED):
+            say(f"CONNECTION LOST WHILE SENDING, the car may still act: {exc}")
+        else:
+            say(f"LUCID REFUSED IT: {exc}")
         return
     say("Lucid accepted the command. Watch the door.")
 
@@ -211,7 +228,10 @@ async def main():
         say(f"Car: {vehicle.config.nickname}")
         describe(vehicle)
         while True:
-            await one_test(api)
+            try:
+                await one_test(api)
+            except APIError as exc:
+                say(f"NOT SENT, or lost before the result: {exc}")
             if input("\nTry another door or direction? [y/N]: ").strip().lower() != "y":
                 break
     print("\nDone. Paste everything above, or the file door-test.log, into the thread.")
@@ -221,6 +241,6 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except APIError as exc:
-        sys.exit(f"Lucid refused: {exc}")
+        sys.exit(f"Could not log in or read the car: {exc}")
     except KeyboardInterrupt:
         sys.exit("\nStopped.")
