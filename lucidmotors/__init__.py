@@ -889,6 +889,42 @@ class LucidAPI:
 
         await self.door_locks_control(vehicle, LockState.LOCK_STATE_LOCKED, doors)
 
+    async def doors_control(
+        self, vehicle: Vehicle, state: DoorState, doors: list[DoorLocation]
+    ) -> None:
+        """
+        Open or close individual doors of a specific vehicle.
+
+        This is the doors themselves, not the locks; see door_locks_control().
+        """
+
+        if not doors:
+            raise ValueError("doors must name at least one door")
+
+        if self._auto_wake and not self.vehicle_is_awake(vehicle):
+            await self.wakeup_vehicle(vehicle)
+
+        request = vehicle_state_service_pb2.DoorControlRequest(
+            door_location=doors,
+            closure_state=state,
+            vehicle_id=vehicle.vehicle_id,
+        )
+        await _check_for_api_error(self._vehicle_service.DoorControl(request))
+
+    async def doors_open(self, vehicle: Vehicle, doors: list[DoorLocation]) -> None:
+        """
+        Open individual doors of a specific vehicle.
+        """
+
+        await self.doors_control(vehicle, DoorState.DOOR_STATE_OPEN, doors)
+
+    async def doors_close(self, vehicle: Vehicle, doors: list[DoorLocation]) -> None:
+        """
+        Close individual doors of a specific vehicle.
+        """
+
+        await self.doors_control(vehicle, DoorState.DOOR_STATE_CLOSED, doors)
+
     async def frunk_control(self, vehicle: Vehicle, state: DoorState) -> None:
         """
         Control the frunk door of a specific vehicle.
